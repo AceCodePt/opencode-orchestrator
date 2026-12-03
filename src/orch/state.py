@@ -191,6 +191,22 @@ def base_from_config(orch_dir: Path | None) -> str:
     return str(b) if b else "main"
 
 
+def declared_base(worktree: Path | str) -> str | None:
+    """The baseBranch a worktree's own `.orchestration/config.json` names.
+
+    Read from the worktree itself, so a base checkout is recognisable even
+    when the project's base could not be resolved this cycle (a discovered
+    directory that a task teardown removed, say). That mis-resolution used to
+    let the base branch itself be scanned as a task."""
+    try:
+        cfg = json.loads(
+            (Path(worktree) / ORCH_DIR / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    base = cfg.get("baseBranch") if isinstance(cfg, dict) else None
+    return str(base) if base else None
+
+
 @dataclass
 class SchedulerPolicy:
     enabled: bool = False
@@ -802,7 +818,13 @@ def scan_project(proj: Project, port: int | None = None) -> list[TaskState]:
     # project's `main` alongside a `preview` base, say) is not a task, and must
     # not be reported as one stalled with a missing worktree.
     known = set(declared) | set(archived) | set(wt_by_branch)
-    branches = {b for b in _branches(common) if b != base and b in known}
+    # A worktree that declares itself the base is not a task, whatever the
+    # project base resolved to. Without this, a stale discovered config path
+    # makes the real base read as "main" and the base branch itself is scanned
+    # as a settled task - then caught up onto main and rebased.
+    declared_bases = {b for path, b in wts if b and declared_base(path) == b}
+    branches = {b for b in _branches(common)
+                if b != base and b not in declared_bases and b in known}
     cap = int(committed_config(common, base).get("verify", {}).get("retryCap") or 3)
 
     names = sorted(set(declared) | set(branches) | set(archived))

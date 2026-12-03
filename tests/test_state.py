@@ -61,6 +61,27 @@ def _proj(root: Path) -> state.Project:
     return proj
 
 
+def test_scan_never_reports_a_declared_base_worktree_as_a_task() -> None:
+    """A project base misread as "main" (a discovery cache entry whose worktree
+    a task teardown removed, for instance) made the real base branch look like
+    a settled task and get rebased onto main. The base worktree's own config
+    names it as base, so the scan must exclude it whatever the project base."""
+    root, tmp = _repo()
+    _git(root, "branch", "-m", "main", "preview")
+    (root / ".orchestration" / "config.json").write_text(
+        '{"baseBranch": "preview"}\n')
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base is preview")
+    proj = state.Project.from_dir(root)
+    assert proj is not None and proj.base == "preview", proj
+    stale = state.Project(proj.common, proj.orch_dir, "main")
+    names = {t.name for t in stale.scan()}
+    assert "preview" not in names, \
+        f"the base branch must not scan as a task: {names}"
+    tmp.cleanup()
+    print("ok: a declared base worktree is never scanned as a task")
+
+
 def test_scan_lists_declared_tasks_as_todo() -> None:
     root, tmp = _repo()
     _task(root, "a-task")

@@ -271,6 +271,18 @@ def _fork_point(cwd: Path, base: str, branch: str) -> tuple[str | None, str | No
     return (fork or merge_base), merge_base
 
 
+def _refuses_base_worktree(wt: Path, branch: str, r: MergeResult) -> bool:
+    """Guard the destructive paths against a mis-resolved project base: a
+    worktree whose own config names it as the base is never a task, so it must
+    never be rebased, merged, reset or removed by the task machinery."""
+    if branch and state.declared_base(wt) == branch:
+        r.fail(f"{wt} is the base worktree for {branch}, not a task; refusing "
+               f"to rebase, merge or tear it down. The project's base was "
+               f"misread this cycle.")
+        return True
+    return False
+
+
 def _catch_up_problem(cwd: Path, base: str, branch: str, why: str) -> str:
     carried, own = _ahead_counts(cwd, base, branch)
     duplicated = (
@@ -291,6 +303,8 @@ def rebase_onto(worktree: Path, base: str) -> MergeResult:
     wt = Path(worktree)
     code, out = _git_stdout(wt, "symbolic-ref", "--short", "-q", "HEAD")
     branch = out if code == 0 and out else "HEAD"
+    if _refuses_base_worktree(wt, branch, r):
+        return r
     fork, merge_base = _fork_point(wt, base, branch)
     if fork and merge_base and fork != merge_base:
         _code, short = _git_stdout(wt, "rev-parse", "--short", fork)
@@ -333,6 +347,9 @@ def merge_and_cleanup(
         r.fail(f"no worktree on {base} found in {common}; cannot merge without one")
         return r
     r.step(f"base worktree: {base_wt} on {base}")
+
+    if _refuses_base_worktree(wt, branch, r):
+        return r
 
     if state._base_merging(common, base):
         r.fail("the base worktree is mid-merge (a conflict awaits resolution); "
@@ -422,6 +439,8 @@ def reset_task(
     worktree = _real_worktree(worktree)
     if worktree is not None and worktree.exists():
         wt = worktree
+        if _refuses_base_worktree(wt, branch, r):
+            return r
         _kill_dispatch(wt)
         for step in _stop_location_workers(wt):
             r.step(step)
@@ -458,6 +477,10 @@ def remove_task(
         r.fail(f"no worktree on {base} found in {common}; cannot clean up without one")
         return r
     r.step(f"base worktree: {base_wt} on {base}")
+
+    wt = _real_worktree(worktree)
+    if wt is not None and _refuses_base_worktree(wt, branch, r):
+        return r
 
     if state._base_merging(common, base):
         r.fail("the base worktree is mid-merge (a conflict awaits resolution); "

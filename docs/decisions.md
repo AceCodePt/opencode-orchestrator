@@ -44,7 +44,16 @@ in one source file has one place to check.
   process to scan for or kill. A hand-opened opencode TUI attaches to the
   same shared opencode service and cannot create a second claim — the branch is the claim.
 - **The base branch is excluded from the task set.** `main` is an integration branch,
-  not a task; only branches other than base are claims.
+  not a task; only branches other than base are claims. The exclusion is by what the
+  worktree *is*, not only by the project's resolved base: any worktree whose own
+  `.orchestration/config.json` names it as `baseBranch` is never a task. This matters
+  when the base cannot be resolved — the discovery walk caches one worktree's
+  `.orchestration` path for a minute, and a task teardown can remove that worktree
+  inside the window, after which reading the vanished path silently fell back to
+  `main`. The real base branch then scanned as a settled task and was rebased onto
+  `main`. The snapshot now re-resolves the project from the live worktrees every
+  cycle, the scan excludes declared bases, and `rebase_onto`/`merge_and_cleanup`/
+  `reset_task`/`remove_task` refuse a base worktree outright.
 - **`project base` is clone-parity, and it is non-destructive.** Repointing an
   existing project's base branch (`orch project base <branch>`) makes it behave as if
   it had been cloned with `--base <branch>` — the same semantics, so there is one

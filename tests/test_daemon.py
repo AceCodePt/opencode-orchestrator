@@ -1593,6 +1593,48 @@ def test_clean_task_is_held_while_the_base_is_mid_merge() -> None:
           "the base is mid-merge and resumes to verify once the base resolves")
 
 
+def test_snapshot_reresolves_a_base_whose_discovered_dir_vanished() -> None:
+    """Discovery caches one worktree's .orchestration path for a minute. A task
+    teardown inside that window removes the worktree, and reading the stale
+    path used to fall back to base "main" - which scanned the real base branch
+    as a task and rebased it onto main. Resolve from live worktrees instead."""
+    saved = _hook_env_saved()
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        os.environ["XDG_CONFIG_HOME"] = str(Path(tmp.name) / "cfg")
+        os.environ["XDG_STATE_HOME"] = str(Path(tmp.name) / "state")
+        root = Path(tmp.name) / "preview"
+        root.mkdir()
+        git = ["git", "-C", str(root)]
+        subprocess.run(["git", "init", "-q", "-b", "preview", str(root)],
+                       check=True)
+        subprocess.run([*git, "config", "user.email", "t@t"], check=True)
+        subprocess.run([*git, "config", "user.name", "t"], check=True)
+        (root / ".orchestration").mkdir()
+        (root / ".orchestration" / "config.json").write_text(
+            '{"baseBranch": "preview"}\n')
+        (root / "seed").write_text("x")
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "seed"], check=True)
+        common = subprocess.run(
+            [*git, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, check=True).stdout.strip()
+
+        sup = daemon.Supervisor()
+        vanished = Path(tmp.name) / "gone" / ".orchestration"
+        sup._projects = {common: vanished}
+        sup._projects_at = time.monotonic()
+        snap = sup.snapshot()
+        assert "preview" not in {t.name for t in snap.tasks}, \
+            "the base branch must not be read as a task"
+        assert all(t.base == "preview" for t in snap.tasks), \
+            [(t.name, t.base) for t in snap.tasks]
+    finally:
+        tmp.cleanup()
+        _hook_env_restore(saved)
+    print("ok: a live worktree re-resolves the base when the discovered dir is gone")
+
+
 def test_snapshot_builds_the_session_to_worktree_map() -> None:
     saved = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")}
     tmp = tempfile.TemporaryDirectory()

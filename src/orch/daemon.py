@@ -664,8 +664,18 @@ class Supervisor:
         crons: list[cron.CronJob] = []
         cron_errors: list[str] = []
         for common, orch in self._discover().items():
-            proj = state.Project(Path(common), orch,
-                                 state.base_from_config(orch))
+            # The discovery walk is cached for a minute, and its entry for a
+            # project is one worktree's .orchestration directory. A task
+            # teardown can remove that worktree inside the window, and reading
+            # the vanished path would silently fall back to base "main" - which
+            # makes the real base scan as a task. Re-resolve against the live
+            # worktrees every cycle; the cached path is only the last resort.
+            live = state.Project.from_common(common)
+            if live is not None and live.orch_dir is not None:
+                proj = live
+            else:
+                proj = state.Project(Path(common), orch,
+                                     state.base_from_config(orch))
             proj_tasks = proj.scan(port)
             tasks.extend(proj_tasks)
             for t in proj_tasks:

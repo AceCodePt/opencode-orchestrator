@@ -90,7 +90,10 @@ Walking one task through the whole loop, from a raw idea to archived work:
    `needs-review`. A project with no committed hook accepts work implicitly — absence of
    a hook is the opt-in.
 6. **Catch up and conflict.** A branch behind its base is rebased there, never merged
-   into a divergent base. A base branch whose published history was rewritten (a
+   into a divergent base. The base branch itself is never a task: a worktree whose own
+   config names it as the base is excluded from the task set even when the project's
+   base could not be read that cycle, and every task path refuses to rebase, merge or
+   remove a base worktree. A base branch whose published history was rewritten (a
    force-push, or a `pull --rebase` over one) orphans the commit every task branch was
    cut from, so the branch carries a patch-identical copy of commits the new base no
    longer has. The catch-up re-anchors such a branch at its old fork point and drops the

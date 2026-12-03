@@ -260,6 +260,31 @@ def test_merge_names_the_rewritten_base_instead_of_a_bare_behind() -> None:
     print("ok: a rewritten base is named when a merge is handed back")
 
 
+def test_task_paths_refuse_to_touch_the_base_worktree() -> None:
+    """If the project's base is misread, the base branch must not be rebased,
+    merged or torn down as if it were a task. Its own config names it as base."""
+    tmp = tempfile.TemporaryDirectory()
+    bare = _bare_repo(tmp)
+    main_wt = bare.parent / "main"
+
+    r = merge.rebase_onto(main_wt, "main")
+    assert not r.ok
+    assert any("base worktree" in p for p in r.problems), r.problems
+
+    r2 = merge.merge_and_cleanup(bare, "main", "main", main_wt, "main")
+    assert not r2.ok
+    assert any("base worktree" in p for p in r2.problems), r2.problems
+
+    r3 = merge.remove_task(bare, "main", "main", main_wt, "main")
+    assert not r3.ok
+    assert any("base worktree" in p for p in r3.problems), r3.problems
+
+    assert main_wt.exists(), "the base worktree survives"
+    assert "main" in _git(bare, "branch", "--list"), "the base branch survives"
+    tmp.cleanup()
+    print("ok: the destructive task paths refuse the base worktree")
+
+
 def test_merge_refuses_while_the_base_is_mid_merge() -> None:
     tmp = tempfile.TemporaryDirectory()
     bare = _bare_repo(tmp)
