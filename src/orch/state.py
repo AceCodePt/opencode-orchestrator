@@ -513,6 +513,43 @@ def _diff(common: Path, base: str, branch: str) -> bool:
     return rc == 0 and out.strip() not in ("", "0")
 
 
+def claim_ref(branch: str) -> str:
+    """The ref recording the commit a task branch was cut from."""
+    return f"refs/orch/claims/{branch}"
+
+
+def _claim_base(common: Path, branch: str) -> str | None:
+    """The commit <branch> was claimed from.
+
+    New claims carry a `refs/orch/claims/<branch>` marker written when the
+    worktree is created. Branches claimed before that marker existed fall back
+    to the oldest reflog entry (`git worktree add -b` records "Created from").
+    None means the starting point is unknowable, so callers stay conservative.
+    """
+    rc, out = _git(common, "rev-parse", "--verify", "--quiet",
+                   claim_ref(branch))
+    if rc == 0 and out.strip():
+        return out.strip()
+    rc, out = _git(common, "reflog", "show", "--format=%H", branch)
+    if rc != 0:
+        return None
+    shas = [line.strip() for line in out.splitlines() if line.strip()]
+    return shas[-1] if shas else None
+
+
+def _produced_since_claim(common: Path, branch: str) -> bool:
+    """True when <branch> holds commits made after it was claimed.
+
+    A branch that committed nothing has its claim commit as its tip, so it is
+    indistinguishable from an already-merged one by ancestry alone. This is the
+    bit that tells a merged task from an empty run."""
+    start = _claim_base(common, branch)
+    if not start:
+        return False
+    rc, out = _git(common, "rev-list", "--count", f"{start}..{branch}")
+    return rc == 0 and out.strip() not in ("", "0")
+
+
 def _merged_into_base(common: Path, base: str, branch: str) -> bool | None:
     """True when <branch> is already contained in <base>.
 
@@ -689,6 +726,8 @@ class TaskState:
     worktree: str | None = None
     dirty: bool = False
     diff: bool = False
+    merged: bool = False
+    produced: bool = False
     behind: bool = False
     rebasing: bool = False
     session: str = SESSION_NONE
@@ -708,6 +747,16 @@ class TaskState:
     @property
     def settled(self) -> bool:
         return self.session in (SESSION_IDLE, SESSION_NONE)
+
+    @property
+    def landed(self) -> bool:
+        """True when the branch's own commits are already contained in base.
+
+        That is a merge that landed outside this loop (a human merged it, or a
+        conflict resolution finished by hand). There is nothing left to merge;
+        only the teardown and the archive remain. `produced` keeps an empty
+        branch - whose tip is an older base commit - from reading as landed."""
+        return self.merged and self.produced
 
     @property
     def status(self) -> str:
@@ -787,6 +836,9 @@ def scan_project(proj: Project, port: int | None = None) -> list[TaskState]:
                     "it in the base worktree (fix the files, git add, git commit). "
                     "Once merged, the daemon archives the task."
                 )
+        if claimed and st.branch:
+            st.merged = _merged_into_base(common, base, st.branch) is True
+            st.produced = _produced_since_claim(common, st.branch)
         if wt is not None and wt.is_dir():
             st.dirty = _dirty(wt)
             st.diff = _diff(common, base, name)

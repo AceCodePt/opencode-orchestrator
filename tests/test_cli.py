@@ -261,6 +261,31 @@ def test_task_list_local_flags_a_committed_nothing_task() -> None:
           "needs-review")
 
 
+def test_task_list_local_flags_an_already_merged_branch_for_archive() -> None:
+    with tempfile.TemporaryDirectory() as wt:
+        t = state.TaskState(project="/tmp/lab/lab.git", name="task-a", base="main",
+                            claimed=True, branch="task-a", worktree=wt,
+                            session=state.SESSION_IDLE, dirty=False, diff=False,
+                            merged=True, produced=True)
+        _FakeProject._instance = _FakeProject([t])
+        orig_status = cli.server_mod.status
+        orig_from = cli.state.Project.from_dir
+        cli.state.Project.from_dir = _FakeProject.from_dir
+        cli.server_mod.status = lambda: {"running": True, "unresponsive": False,
+                                         "port": 4096}
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli.cmd_task_list(_args(status="needs-review"))
+            out = buf.getvalue()
+            assert "already merged into base" in out, out
+            assert "task archive" in out, out
+        finally:
+            cli.state.Project.from_dir = orig_from
+            cli.server_mod.status = orig_status
+    print("ok: the local `task list` tells you to archive an already-merged branch")
+
+
 def test_task_list_limit_caps_the_listing() -> None:
     tasks = [state.TaskState(project="/tmp/lab/lab.git", name=f"task-{i:02d}",
                              base="main") for i in range(12)]

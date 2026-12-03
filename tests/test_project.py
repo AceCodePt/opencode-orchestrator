@@ -348,9 +348,42 @@ def test_clone_tracks_origin_and_sets_upstream() -> None:
             rc, out = project._run(["git", "-C", str(store), "config",
                                     "--get", "branch.main.merge"])
             assert rc == 0 and out == "refs/heads/main", out
+            rc, out = project._run(["git", "-C", str(store), "config",
+                                    "--get", "pull.ff"])
+            assert rc == 0 and out == "only", \
+                "a divergent pull must not rewrite the base"
         finally:
             _restore_state_env(old, old_cfg)
     print("ok: clone tracks origin and points the base branch at its upstream")
+
+
+def test_clone_refuses_a_pull_that_would_rewrite_the_base() -> None:
+    """The base is what every task branch is cut from. A pull that rebases it
+    rewrites published commits and orphans every live task branch, so a plain
+    `git pull` may only fast-forward: a divergent one aborts instead."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = _make_source(Path(tmp))
+        old, old_cfg = _set_state_env(Path(tmp))
+        try:
+            r = project.clone(src, name="demo", path=tmp,
+                              allow_unsupervised=True)
+            assert r.ok, r.problems
+            base_wt = Path(tmp) / "demo" / "main"
+            for repo, name in ((base_wt, "local"), (Path(src), "upstream")):
+                (repo / f"{name}.py").write_text(f"# {name}\n")
+                subprocess.run(["git", "-C", str(repo), "add", "-A"],
+                               capture_output=True, text=True, check=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m",
+                                f"{name} work"],
+                               capture_output=True, text=True, check=True)
+            p = subprocess.run(["git", "-C", str(base_wt), "pull"],
+                               capture_output=True, text=True)
+            assert p.returncode != 0, \
+                "a divergent pull must abort instead of rebasing the base"
+            assert "fast-forward" in (p.stdout + p.stderr).lower(), p.stderr
+        finally:
+            _restore_state_env(old, old_cfg)
+    print("ok: a clone refuses a pull that would rewrite the base")
 
 
 def test_create_refuses_bad_names_and_existing_targets() -> None:

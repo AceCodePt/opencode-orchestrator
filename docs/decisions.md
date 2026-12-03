@@ -349,14 +349,29 @@ in one source file has one place to check.
   a human-started task in the base worktree; a machine-started task gets an agent
   dispatched into the
   base worktree to resolve and commit, bounded by `retryCap` before it escalates to a
-  human. Either way, once the merge lands the branch is merged into base, so the
-  branch tip is base's tip and the daemon can no longer tell the resolved conflict
-  from an empty run: it holds the task as `needs-review` for a human to archive. The
+  human. Either way, once the merge lands the branch's commits are contained in base.
+  A contained branch that **produced work since its claim** is finalized rather than
+  held: there is nothing to merge, so the cleanup hooks run, the worktree and branch are
+  removed, and the spec is archived. The claim's starting commit is recorded in
+  `refs/orch/claims/<branch>` at dispatch (older claims fall back to the branch reflog),
+  so a contained branch that committed nothing is still distinguishable and stays a
+  `needs-review` hold for a human. The
   failed-merge backoff is honoured like every other held case, so the hold is not
   re-emitted on every tick. The resolution agent
   is detected by base-worktree path **and** task title, because the base worktree is
   shared with every task. `task merge`
   still re-runs a merge after a human has aborted or fixed one.
+- **A rewritten base re-anchors the branch; it is never replayed as task work.** A
+  force-push (or a `pull --rebase` of already-published commits) orphans every task
+  branch's fork point. The branch then carries a patch-identical copy of base's own
+  commits; a three-way merge against the old merge base turns one real commit into
+  dozens of conflicted files, and the conflict set hides which hunks are the task's.
+  The catch-up reads the old fork point from base's reflog (`merge-base --fork-point`,
+  falling back to the merge base) and rebases with `--no-reapply-cherry-picks`, so only
+  the commits the task produced are replayed. Its steps name the rewrite and the number
+  of dropped duplicates, so a resolving agent knows the remaining conflicts are its own
+  work. This is a recovery path, not a licence to rewrite a base: it cannot remove the
+  semantic conflicts a rewrite creates.
 - **`remove_task` and `reset_task` force-delete the branch** — they are explicit
   removal acts (a verified diff-less task, or a human decided to discard). Only
   `merge_and_cleanup` uses `-d`, preserving "a `-d` refusal means real unmerged work".
@@ -593,6 +608,12 @@ in one source file has one place to check.
   rotted into the unknown-sync marker and per-worktree pushes had nothing to compare
   against. A project with no origin is left untracked, not failed. The daemon loop
   still never fetches; refresh is a manual `git fetch`.
+- **A default `git pull` may only fast-forward the base.** Tracking also pins
+  `pull.ff=only`. The base is what every task branch is cut from and merged into, so
+  a pull that rebases it rewrites published commits and orphans every live task
+  branch in one step. A divergent pull now aborts and asks the human to choose; an
+  explicit `git pull --rebase` still works when that is really what they mean. This
+  is the prevention counterpart to the catch-up re-anchor in `merge.py`.
 
 ## Removed with the store and the router
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from orch import dispatch, envfilter, verify  # noqa: E402
+from orch import dispatch, envfilter, state, verify  # noqa: E402
 
 
 def _repo() -> tuple[Path, tempfile.TemporaryDirectory]:
@@ -82,6 +82,27 @@ def test_missing_task_file_needs_an_explicit_prompt() -> None:
     assert dispatch.BACKGROUND_RULE in p.prompt
     tmp.cleanup()
     print("ok: ad-hoc dispatch requires an explicit prompt")
+
+
+def test_create_worktree_records_the_claim_marker() -> None:
+    root, tmp = _repo()
+    _task_file(root, "probe")
+    _commit(root)
+    p, err = dispatch.plan(root, "probe")
+    assert err is None and p is not None
+    r = dispatch.Result(ok=True)
+    assert dispatch.create_worktree(p, r), r.problems
+    base_tip = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True).stdout.strip()
+    marker = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", "--quiet",
+         state.claim_ref("probe")], capture_output=True, text=True)
+    assert marker.returncode == 0, "the claim must be recorded for the scan"
+    assert marker.stdout.strip() == base_tip, \
+        "the claim points at the commit the branch was cut from"
+    tmp.cleanup()
+    print("ok: creating a worktree records the claim marker")
 
 
 def test_start_creates_a_session_via_the_server_api() -> None:

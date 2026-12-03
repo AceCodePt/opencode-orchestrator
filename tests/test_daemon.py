@@ -348,6 +348,41 @@ def test_claimed_clean_diff_task_still_verifies() -> None:
     print("ok: a committed, diffing task still goes to verification")
 
 
+def test_landed_branch_is_finalized_not_held_for_review() -> None:
+    mem = daemon.LoopState()
+    t = _task(session=state.SESSION_IDLE, dirty=False, diff=False,
+              merged=True, produced=True)
+    daemon.decide(_snap(now=NOW, tasks=[t], mem=mem))
+    acts = daemon.decide(_snap(now=NOW + daemon.SETTLE_BUDGET_S + 1,
+                               tasks=[t], mem=mem))
+    assert _kinds(acts) == [daemon.MERGE], _kinds(acts)
+    assert "already contained" in acts[0].reason, acts[0].reason
+    print("ok: a branch merged outside the loop is finalized, not held")
+
+
+def test_interrupted_landed_branch_is_finalized() -> None:
+    mem = daemon.LoopState()
+    t = _task(session=state.SESSION_IDLE, interrupted=True,
+              dirty=False, diff=False, merged=True, produced=True)
+    daemon.decide(_snap(now=NOW, tasks=[t], mem=mem))
+    acts = daemon.decide(_snap(now=NOW + daemon.SETTLE_BUDGET_S + 1,
+                               tasks=[t], mem=mem))
+    assert _kinds(acts) == [daemon.MERGE], _kinds(acts)
+    print("ok: an interrupted turn whose branch already landed is still finalized")
+
+
+def test_contained_empty_branch_is_still_held_for_review() -> None:
+    mem = daemon.LoopState()
+    t = _task(session=state.SESSION_IDLE, dirty=False, diff=False,
+              merged=True, produced=False)
+    daemon.decide(_snap(now=NOW, tasks=[t], mem=mem))
+    acts = daemon.decide(_snap(now=NOW + daemon.SETTLE_BUDGET_S + 1,
+                               tasks=[t], mem=mem))
+    assert _kinds(acts) == [daemon.NEEDS_REVIEW], _kinds(acts)
+    assert daemon.MERGE not in _kinds(acts), "an empty claim is never finalized"
+    print("ok: an empty branch contained in base is held, never finalized")
+
+
 def test_claimed_dirty_task_still_verifies_not_held() -> None:
     mem = daemon.LoopState()
     t = _task(session=state.SESSION_IDLE, dirty=True, diff=False)
@@ -1480,7 +1515,7 @@ def test_a_resolver_session_for_a_different_task_does_not_block_this_one() -> No
     print("ok: a resolver for another task never blocks this task's resolve")
 
 
-def test_auto_resolved_conflict_is_held_for_review() -> None:
+def test_auto_resolved_conflict_is_finalized_not_held() -> None:
     root, wt, tmp = _conflicted_repo()
     proj = state.Project.from_dir(root)
     assert proj is not None
@@ -1491,18 +1526,19 @@ def test_auto_resolved_conflict_is_held_for_review() -> None:
     assert state._base_merging(root, "main") is None, "the merge must be complete"
     t = next(x for x in proj.scan() if x.name == "task-a")
     assert not t.conflicted, "the scan must no longer report the conflict"
-    assert t.status == state.NEEDS_REVIEW, t.status
+    assert t.landed, "the resolved branch produced work and is contained in base"
     mem = daemon.LoopState()
     daemon.decide(_snap(now=NOW, tasks=[t], mem=mem))
     acts = daemon.decide(_snap(now=NOW + daemon.SETTLE_BUDGET_S + 1,
                                tasks=[t], mem=mem))
-    # the branch tip is now base's tip, so the daemon can no longer tell the
-    # resolved merge from an empty run: hold it for a human instead of archiving.
-    assert _kinds(acts) == [daemon.NEEDS_REVIEW], _kinds(acts)
+    # the merge landed: the branch's own commits are in base, so there is
+    # nothing to merge. Finalize it (cleanup hooks + teardown + archive) rather
+    # than holding a task whose work is already on base.
+    assert _kinds(acts) == [daemon.MERGE], _kinds(acts)
     assert daemon.REMOVE not in _kinds(acts)
     assert daemon.RESOLVE not in _kinds(acts)
     tmp.cleanup()
-    print("ok: a resolved conflict is held for review, not silently archived")
+    print("ok: a resolved conflict is finalized, not held or silently archived")
 
 
 def test_clean_task_is_held_while_the_base_is_mid_merge() -> None:

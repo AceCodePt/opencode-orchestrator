@@ -28,6 +28,8 @@ task.md committed (base)  →  branch exists (claimed)  →  agent dispatched
                → re-verify the integrated tree  →  fast-forward merge + archive + teardown
           → fail:  daemon injects the failure back, bounded by retryCap
           → empty: branch committed nothing since its claim  →  held for review
+          → landed: the branch's own commits are already contained in base
+                    →  finalize (cleanup hooks + teardown + archive; no re-merge)
      →  needs-review: dirty work, an empty branch, retries exhausted, an unresolved
         rebase, a dirty base worktree, a missing worktree, or a turn the user
         interrupted in the TUI (held, never auto-merged)
@@ -71,8 +73,11 @@ Walking one task through the whole loop, from a raw idea to archived work:
    `needs-review` for you. So does a claimed branch whose tip is still base's tip: it
    committed nothing since its claim — the shape a turn-1 crash, a quota stop or a
    provider error leaves — so the worktree and branch are kept and the spec stays in
-   `tasks/`, never harvested as an empty run. Everything else is handed to the
-   committed `session-idle` verification hook.
+   `tasks/`, never harvested as an empty run. The exception is a branch that produced
+   work and is already contained in base (a human merged it, or a conflict resolution
+   finished outside the daemon): there is nothing to merge, so it is finalized — the
+   cleanup hooks run, the worktree and branch are removed, and the spec is archived.
+   Everything else is handed to the committed `session-idle` verification hook.
 5. **Verify and merge.** The daemon runs the verification hook committed on the base
    branch (never the agent's working-tree copy). On a pass the hook also idempotently
    commits any files the agent left uncommitted. If base has advanced since the branch
@@ -85,7 +90,13 @@ Walking one task through the whole loop, from a raw idea to archived work:
    `needs-review`. A project with no committed hook accepts work implicitly — absence of
    a hook is the opt-in.
 6. **Catch up and conflict.** A branch behind its base is rebased there, never merged
-   into a divergent base. The base worktree is never left mid-merge by orch. If the
+   into a divergent base. A base branch whose published history was rewritten (a
+   force-push, or a `pull --rebase` over one) orphans the commit every task branch was
+   cut from, so the branch carries a patch-identical copy of commits the new base no
+   longer has. The catch-up re-anchors such a branch at its old fork point and drops the
+   duplicated prefix, so only the task's own commits are replayed and the conflict set
+   is its real work rather than the whole rewritten history. The base worktree is never
+   left mid-merge by orch. If the
    rebase conflicts, the session already bound to the task worktree is told to resolve
    hunk by hunk — preserving both sides' intent, with the task spec authoritative — and
    to `git rebase --continue`; no new resolver worktree or session is created. The
@@ -321,8 +332,11 @@ base worktree checked out beside it, so the daemon can supervise it. The project
 name is taken from the URL's repo name (`--name` overrides), `--dir` chooses the
 parent (prompted when omitted), and the bare store keeps `origin` → `<url>` and
 **tracks it at setup**: the store gets a fetch refspec, fetches origin, and points
-the base branch at its upstream, so the remote is tracked by default. orch never
-fetches inside the daemon loop; refresh is a manual `git fetch`.
+the base branch at its upstream, so the remote is tracked by default. It also pins
+`pull.ff=only`: the base is what every task branch is cut from, so a plain `git pull`
+may only fast-forward — a divergent one aborts instead of rebasing published commits
+out from under live task branches. orch never fetches inside the daemon loop; refresh
+is a manual `git fetch`.
 
 The base branch follows the rule the rest of orch uses everywhere, with one
 clone-specific addition: if the repo is already orchestrated, the branch its

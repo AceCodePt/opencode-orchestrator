@@ -277,6 +277,44 @@ def test_scan_clean_no_diff_needs_review() -> None:
     print("ok: a clean branch identical to base needs review")
 
 
+def test_scan_tells_a_merged_branch_from_an_empty_one() -> None:
+    root, tmp = _repo()
+    _task(root, "a-task")
+    wt = _claim(root, "a-task")
+    (wt / "work.txt").write_text("task work\n")
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-q", "-m", "work")
+
+    # Land the work by hand, exactly as a human's `git merge` would.
+    _git(root, "merge", "--no-ff", "--no-edit", "a-task")
+
+    t = next(x for x in _proj(root).scan() if x.name == "a-task")
+    assert not t.diff, "the work is in base now"
+    assert t.merged, "the branch tip is contained in base"
+    assert t.produced, "the branch committed after it was claimed"
+    assert t.landed, "a merged branch with work is landed"
+    tmp.cleanup()
+    print("ok: a branch merged by hand reads as landed")
+
+
+def test_scan_does_not_call_an_empty_branch_landed() -> None:
+    root, tmp = _repo()
+    _task(root, "a-task")
+    _claim(root, "a-task")  # no commit: the tip is still the base tip
+
+    (root / "base.txt").write_text("base moves on\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base moves")
+
+    t = next(x for x in _proj(root).scan() if x.name == "a-task")
+    assert t.merged, "the empty branch's tip is now an ancestor of base"
+    assert not t.produced, "nothing was committed after the claim"
+    assert not t.landed, "an empty branch must never read as landed"
+    assert t.status == state.NEEDS_REVIEW
+    tmp.cleanup()
+    print("ok: an empty branch is not landed even when base moves past it")
+
+
 def test_interrupted_status_is_held_for_review_either_way() -> None:
     wt = tempfile.mkdtemp(prefix="orch-status-")
     try:

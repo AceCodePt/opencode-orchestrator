@@ -60,6 +60,26 @@ def _claim_task(bare: Path, name: str, content: str = "# task-a") -> Path:
     return wt
 
 
+def _rewrite_tip(worktree: Path) -> str:
+    """Recreate HEAD with a new SHA but the same tree, message and parent, the
+    way a rebase or `pull --rebase` rewrites published history. The pinned
+    committer date keeps the commit distinct even when the original was made in
+    the same second. Leaves the worktree on the new commit and returns it."""
+    tree = _git(worktree, "rev-parse", "HEAD^{tree}")
+    parent = _git(worktree, "rev-parse", "HEAD^")
+    message = _git(worktree, "log", "-1", "--format=%B")
+    env = dict(os.environ,
+               GIT_COMMITTER_DATE="2020-01-01T00:00:00 +0000",
+               GIT_AUTHOR_DATE="2020-01-01T00:00:00 +0000")
+    p = subprocess.run(["git", "-C", str(worktree), "commit-tree", tree,
+                        "-p", parent, "-m", message],
+                       capture_output=True, text=True, env=env, timeout=10)
+    assert p.returncode == 0, p.stderr
+    new = p.stdout.strip()
+    _git(worktree, "reset", "--hard", new)
+    return new
+
+
 def test_merge_done_task_folds_branch_archives_and_cleans_up() -> None:
     tmp = tempfile.TemporaryDirectory()
     bare = _bare_repo(tmp)
@@ -185,6 +205,59 @@ def test_rebase_catches_a_conflicting_branch_up_in_the_task_worktree() -> None:
     assert r2.ok, r2.problems
     tmp.cleanup()
     print("ok: a conflict is resolved in the task worktree, then fast-forwarded")
+
+
+def test_rebase_reanchors_a_branch_cut_from_a_rewritten_base() -> None:
+    """A base branch rewritten under a task branch (a force-push, a
+    `pull --rebase` of published history) leaves the branch carrying a
+    patch-identical copy of base's own commits. Plain git merge sees 49
+    conflicts against the rewritten base's own history; the catch-up rebase
+    must drop that duplicated prefix and replay only the task's real work."""
+    tmp = tempfile.TemporaryDirectory()
+    bare = _bare_repo(tmp)
+    main_wt = bare.parent / "main"
+    (main_wt / "base.py").write_text("# base work\n")
+    _git(main_wt, "add", "-A")
+    _git(main_wt, "commit", "-q", "-m", "base work")
+    wt = _claim_task(bare, "task-a")
+    _git(bare, "merge-base", "--is-ancestor", "main", "task-a")
+
+    new_tip = _rewrite_tip(main_wt)
+    assert _git(bare, "rev-parse", "main") == new_tip
+    assert _git(bare, "rev-list", "--count", "main..task-a") == "2", \
+        "the branch still carries the old base tip"
+
+    r = merge.rebase_onto(wt, "main")
+    assert r.ok and not r.conflicted, r.problems
+    assert _git(wt, "rev-list", "--count", "main..HEAD") == "1", \
+        "only the task's own commit is replayed"
+    assert _git(wt, "log", "--format=%s", "main..HEAD") == "work for task-a"
+    assert any("rewritten" in s for s in r.steps), r.steps
+    assert any("already in main" in s for s in r.steps), r.steps
+    assert _git(main_wt, "rev-parse", "HEAD") == new_tip, "base is untouched"
+    assert (wt / "task.py").exists(), "the task's work survives"
+    assert (wt / "base.py").exists(), "the rewritten base's work is carried"
+    tmp.cleanup()
+    print("ok: a rewritten base re-anchors the branch to its own commits")
+
+
+def test_merge_names_the_rewritten_base_instead_of_a_bare_behind() -> None:
+    tmp = tempfile.TemporaryDirectory()
+    bare = _bare_repo(tmp)
+    main_wt = bare.parent / "main"
+    (main_wt / "base.py").write_text("# base work\n")
+    _git(main_wt, "add", "-A")
+    _git(main_wt, "commit", "-q", "-m", "base work")
+    wt = _claim_task(bare, "task-a")
+    _rewrite_tip(main_wt)
+
+    r = merge.merge_and_cleanup(bare, "task-a", "task-a", wt, "main")
+    assert not r.ok and r.retry, r.problems
+    assert any("rewritten" in p for p in r.problems), r.problems
+    assert any("1 commit(s) already in main" in p for p in r.problems), r.problems
+    assert wt.exists(), "the worktree survives for the catch-up"
+    tmp.cleanup()
+    print("ok: a rewritten base is named when a merge is handed back")
 
 
 def test_merge_refuses_while_the_base_is_mid_merge() -> None:
@@ -515,6 +588,71 @@ def test_reset_closes_a_task_whose_worktree_is_already_gone() -> None:
             else:
                 os.environ[k] = v
     print("ok: `orch task reset` closes a task whose worktree vanished")
+
+
+def test_merge_finalizes_a_branch_that_landed_outside_the_daemon() -> None:
+    tmp = tempfile.TemporaryDirectory()
+    bare = _bare_repo(tmp)
+    main_wt = bare.parent / "main"
+    marker = Path(tmp.name) / "cleanup-ran"
+    hook = main_wt / ".orchestration" / "hooks" / "pre-task-cleanup"
+    hook.write_text("#!/usr/bin/env bash\n"
+                    f"echo ran > {marker}\n")
+    hook.chmod(0o755)
+    _git(main_wt, "add", "-A")
+    _git(main_wt, "commit", "-q", "-m", "add cleanup hook")
+
+    # Record the claim start the way dispatch does, then land the work by hand.
+    base_tip = _git(main_wt, "rev-parse", "HEAD")
+    wt = _claim_task(bare, "task-a")
+    _git(bare, "update-ref", state.claim_ref("task-a"), base_tip)
+    _git(main_wt, "merge", "--no-ff", "--no-edit", "task-a")
+    merged_tip = _git(main_wt, "rev-parse", "HEAD")
+
+    r = merge.merge_and_cleanup(bare, "task-a", "task-a", wt, "main")
+    assert r.ok, r.problems
+    assert any("already contained" in s for s in r.steps), r.steps
+    assert marker.exists(), "the cleanup hooks must still run"
+    assert not wt.exists(), "the worktree must be removed"
+    assert "task-a" not in _git(main_wt, "branch", "--list")
+    assert (main_wt / "archive" / "task-a" / "task.md").exists(), \
+        "the spec must be archived"
+    assert _git(main_wt, "rev-parse", "HEAD^") == merged_tip, \
+        "only the archive commit is added; the work is not merged twice"
+    verify_ref = subprocess.run(
+        ["git", "-C", str(bare), "show-ref", "--verify", "-q",
+         state.claim_ref("task-a")], capture_output=True, text=True)
+    assert verify_ref.returncode != 0, "the claim marker is cleaned up"
+    tmp.cleanup()
+    print("ok: a branch already merged by hand is finalized, not merged twice")
+
+
+def test_merge_refuses_to_finalize_an_empty_claim_that_is_contained() -> None:
+    tmp = tempfile.TemporaryDirectory()
+    bare = _bare_repo(tmp)
+    main_wt = bare.parent / "main"
+
+    wt = bare.parent / "noop-task"
+    _git(bare, "worktree", "add", "-b", "noop-task", str(wt), "main")
+    _git(wt, "config", "user.email", "t@t")
+    _git(wt, "config", "user.name", "t")
+    _git(bare, "update-ref", state.claim_ref("noop-task"),
+         _git(bare, "rev-parse", "noop-task"))
+
+    (main_wt / "tasks" / "noop-task").mkdir(parents=True)
+    (main_wt / "tasks" / "noop-task" / "task.md").write_text("# Noop\n")
+    _git(main_wt, "add", "-A")
+    _git(main_wt, "commit", "-q", "-m", "declare noop and move base")
+    assert state._merged_into_base(bare, "main", "noop-task") is True, \
+        "the empty branch is an ancestor of base"
+
+    r = merge.merge_and_cleanup(bare, "noop-task", "noop-task", wt, "main")
+    assert not r.ok
+    assert any("committed nothing" in p for p in r.problems), r.problems
+    assert wt.exists(), "an empty claim is held for a human, never torn down"
+    assert "noop-task" in _git(main_wt, "branch", "--list")
+    tmp.cleanup()
+    print("ok: an empty claim contained in base is refused, not finalized")
 
 
 def main() -> int:

@@ -387,6 +387,24 @@ def decide(snap: Snapshot) -> list[Action]:
             continue
 
         if not t.dirty and not t.diff:
+            if t.landed:
+                # The branch's own commits are already in base: a human merged
+                # it by hand, or a conflict resolution finished outside this
+                # loop. There is nothing to merge, but the teardown the daemon
+                # would have run still applies - cleanup hooks, worktree and
+                # branch removal, archive. Reuse MERGE: merge_and_cleanup sees
+                # the containment and only finalizes.
+                actions.append(Action(
+                    MERGE, t.name,
+                    "branch is already contained in base",
+                    "the merge landed outside the daemon; run the cleanup hooks, "
+                    "remove the worktree and branch, and archive the spec",
+                    project=t.project, worktree=t.worktree,
+                    branch=t.branch, base=t.base,
+                ))
+                mem.wait_until[key] = snap.now + MERGE_BACKOFF_S
+                _reset_loop(mem, key, keep=("wait_until",))
+                continue
             # The branch tip is still base's tip: the agent stopped without
             # committing anything. That is "not busy", not "done" - a provider
             # error, a quota stop, or a crash leaves exactly this shape, and a

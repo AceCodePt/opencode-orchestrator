@@ -39,6 +39,18 @@ def _git(cwd: Path, *args: str, timeout: int = 60) -> tuple[int, str]:
         return 1, str(e)
 
 
+def _git_stdout(cwd: Path, *args: str, timeout: int = 60) -> tuple[int, str]:
+    """Like `_git`, but stderr is kept out of the value a caller parses."""
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return p.returncode, (p.stdout or "").strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
 def _hook_env(name: str, branch: str, worktree: Path | None,
               base: str) -> dict[str, str]:
     return {
@@ -54,6 +66,11 @@ def _branch_exists(cwd: Path, branch: str) -> bool:
     code, _ = _git(cwd, "rev-parse", "--verify", "--quiet",
                    f"refs/heads/{branch}")
     return code == 0
+
+
+def _forget_claim(base_wt: Path, branch: str) -> None:
+    """Drop the claim marker once the branch it describes is gone."""
+    _git(base_wt, "update-ref", "-d", state.claim_ref(branch))
 
 
 def _merged_into_head(cwd: Path, branch: str) -> bool:
@@ -203,6 +220,7 @@ def _remove_worktree_and_branch(
 
     if not _branch_exists(base_wt, branch):
         r.step(f"branch {branch} already gone")
+        _forget_claim(base_wt, branch)
         _git(common, "worktree", "prune")
         dispatch.run_hook(base_wt, "post-task-cleanup", env)
         return
@@ -214,8 +232,54 @@ def _remove_worktree_and_branch(
         return
     r.step(f"deleted branch {branch}")
 
+    _forget_claim(base_wt, branch)
     _git(common, "worktree", "prune")
     dispatch.run_hook(base_wt, "post-task-cleanup", env)
+
+
+def _ahead_counts(cwd: Path, base: str, branch: str) -> tuple[int, int]:
+    """(carried, own) non-merge commits on <branch> that <base> lacks.
+
+    `carried` counts all of them; `own` drops the ones whose patch <base>
+    already has. A rewritten base (a rebase of published history, a pull
+    --rebase over a force-push) leaves the branch carrying a patch-identical
+    copy of base's own commits: carried is large, own is the handful the task
+    actually produced."""
+    carried = own = 0
+    code, out = _git_stdout(cwd, "rev-list", "--count", "--no-merges",
+                            f"{base}..{branch}")
+    if code == 0 and out.isdigit():
+        carried = int(out)
+    code, out = _git_stdout(cwd, "rev-list", "--count", "--cherry-pick",
+                            "--right-only", "--no-merges", f"{base}...{branch}")
+    if code == 0 and out.isdigit():
+        own = int(out)
+    return carried, own
+
+
+def _fork_point(cwd: Path, base: str, branch: str) -> tuple[str | None, str | None]:
+    """(fork, merge_base) for <branch> against <base>.
+
+    The fork point prefers base's reflog, which still remembers the tip the
+    branch was cut from after base was rewritten; the plain merge base is the
+    fallback when the reflog is gone. The two differ exactly in the rewritten
+    case, which is what callers report."""
+    code, out = _git_stdout(cwd, "merge-base", base, branch)
+    merge_base = out if code == 0 and out else None
+    code, out = _git_stdout(cwd, "merge-base", "--fork-point", base, branch)
+    fork = out if code == 0 and out else None
+    return (fork or merge_base), merge_base
+
+
+def _catch_up_problem(cwd: Path, base: str, branch: str, why: str) -> str:
+    carried, own = _ahead_counts(cwd, base, branch)
+    duplicated = (
+        f" It still carries {carried - own} commit(s) already in {base} "
+        f"(the base history was rewritten); the rebase drops them."
+        if carried > own else ""
+    )
+    return (f"{branch} {why}; catch it up (rebase) and verify the integrated "
+            f"tree before merging.{duplicated}")
 
 
 def rebase_onto(worktree: Path, base: str) -> MergeResult:
@@ -225,7 +289,19 @@ def rebase_onto(worktree: Path, base: str) -> MergeResult:
     the integrated tree before merging it forward."""
     r = MergeResult()
     wt = Path(worktree)
-    code, out = _git(wt, "rebase", base)
+    code, out = _git_stdout(wt, "symbolic-ref", "--short", "-q", "HEAD")
+    branch = out if code == 0 and out else "HEAD"
+    fork, merge_base = _fork_point(wt, base, branch)
+    if fork and merge_base and fork != merge_base:
+        _code, short = _git_stdout(wt, "rev-parse", "--short", fork)
+        r.step(f"{branch} was cut from {short}; {base} no longer contains it "
+               f"(the base history was rewritten), so the rebase re-anchors")
+    carried, own = _ahead_counts(wt, base, branch)
+    if carried > own:
+        r.step(f"{branch} carries {carried - own} commit(s) already in {base}; "
+               f"only its {own} own commit(s) are replayed")
+    code, out = _git(wt, "rebase", "--fork-point",
+                     "--no-reapply-cherry-picks", base)
     if code == 0:
         r.step(f"rebased onto {base}")
         return r
@@ -276,13 +352,32 @@ def merge_and_cleanup(
                f"branch is merged. The verification hook must have passed and committed.")
         return r
 
+    if state._merged_into_base(common, base, branch) is True:
+        # The branch's latest commit is already in base: a human merged it by
+        # hand, or a conflict resolution finished outside this loop. Nothing is
+        # left to merge, but the teardown and the cleanup hooks still apply.
+        # Refuse an empty claim: its tip is an older base commit and it is
+        # contained too, which must stay a human decision, not a silent archive.
+        if not state._produced_since_claim(common, branch):
+            r.fail(f"{branch} is already contained in {base} but committed "
+                   f"nothing since its claim; there is nothing to merge. Review "
+                   f"it, then close it with `orch task archive` or `orch task reset`.")
+            return r
+        r.step(f"{branch} is already contained in {base}; nothing to merge")
+        _remove_worktree_and_branch(common, base_wt, name, branch, wt, base, r)
+        if not r.ok:
+            return r
+        for s in _archive(common, base_wt, name, base):
+            r.step(s)
+        r.step(f"{name} -> already merged and archived")
+        return r
+
     if state._behind(common, base, branch):
         # A fast-forward cannot land a branch that is missing base commits. The
         # daemon catches the branch up and re-verifies first; refuse rather than
         # create a merge commit that nobody verified.
         r.retry = True
-        r.fail(f"{branch} is behind {base}; catch it up (rebase) and verify the "
-               f"integrated tree before merging")
+        r.fail(_catch_up_problem(common, base, branch, f"is behind {base}"))
         return r
 
     code, out = _git(base_wt, "merge", "--ff-only", branch)
@@ -345,6 +440,7 @@ def reset_task(
         r.step(f"deleted branch {branch}")
     else:
         r.step(f"branch {branch} already gone")
+    _forget_claim(base_wt, branch)
     _git(common, "worktree", "prune")
     return r
 

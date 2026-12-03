@@ -235,6 +235,12 @@ def create_worktree(p: Plan, result: Result) -> bool:
             return False
         result.step(f"worktree {p.worktree.name} on existing branch {p.branch}")
         return True
+    # Record where the claim started so scan can tell a merged branch from a
+    # branch that committed nothing. The branch was just created at base, so its
+    # own tip is the claim commit.
+    rc, sha = _git(p.dispatcher, "rev-parse", f"refs/heads/{p.branch}")
+    if rc == 0 and sha:
+        _git(p.dispatcher, "update-ref", state.claim_ref(p.branch), sha)
     result.step(f"worktree {p.worktree.name} on new branch {p.branch} from {p.base}")
     return True
 

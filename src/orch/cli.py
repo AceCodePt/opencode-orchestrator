@@ -301,6 +301,9 @@ def _classify_wait(t: state.TaskState, base_wt: Path | None) -> tuple[str | None
     if t.conflicted:
         return "needs-you", f"resolve the merge conflict in {_q(base_wt)}", \
             "merge conflict in progress"
+    if t.landed:
+        return "needs-you", f"orch task archive -C {_q(base_wt)} {t.name}", \
+            "the branch is already merged into base; archive it to finish"
     if t.rebasing:
         return "looks-done", None, \
             "rebase in progress: the task's own agent is resolving it"

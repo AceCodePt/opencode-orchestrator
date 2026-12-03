@@ -211,8 +211,8 @@ def create(name: str, path: str | None = None, gh: bool = True,
         err = _track_remote(store, base)
         if err:
             return fail(err)
-        result.step("tracks origin - fetch refspec, fetch, and the base "
-                    "branch's upstream")
+        result.step("tracks origin - fetch refspec, fetch, the base branch's "
+                    "upstream, and ff-only pulls")
 
     return result
 
@@ -314,6 +314,13 @@ def _track_remote(store: Path, base: str) -> str | None:
                         "--set-upstream-to", f"origin/{base}", base])
         if rc != 0:
             return out or f"git branch --set-upstream-to origin/{base} failed"
+    # The base is the branch every task is cut from and merged into. A pull
+    # that rebases it rewrites published commits and orphans every live task
+    # branch, so a plain `pull` may only fast-forward. An explicit `git pull
+    # --rebase` still works, it just cannot happen by default.
+    rc, out = _run(["git", "-C", str(store), "config", "pull.ff", "only"])
+    if rc != 0:
+        return out or "git config pull.ff only failed"
     return None
 
 
@@ -475,8 +482,8 @@ def clone(
     err = _track_remote(store, base)
     if err:
         return result.fail(err)
-    result.step("tracks origin - fetch refspec, fetch, and the base "
-                "branch's upstream")
+    result.step("tracks origin - fetch refspec, fetch, the base branch's "
+                "upstream, and ff-only pulls")
 
     return result
 
@@ -503,8 +510,8 @@ def base(common: Path | str, target_branch: str) -> CreateResult:
     err = _track_remote(store, branch)
     if err:
         return result.fail(err)
-    result.step("tracks origin - fetch refspec, fetch, and the base "
-                "branch's upstream")
+    result.step("tracks origin - fetch refspec, fetch, the base branch's "
+                "upstream, and ff-only pulls")
     old_base, _ = _current_base(store)
 
     target = project / branch

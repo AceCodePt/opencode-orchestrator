@@ -67,7 +67,8 @@ So the observable git state of the branch is the whole story when a task settles
 | --- | --- | --- |
 | dirty (untracked/staged/modified) | work the agent did not commit; the hook will commit it on a pass | run the hook → retrigger or `needs-review` |
 | clean + diff vs base | the agent (or a passed hook) committed the work | run the hook → **merge + archive + teardown** |
-| clean + identical to base | nothing was produced | **remove + archive** (no verification needed) |
+| clean + already contained in base | the branch produced work and it is already in base (merged by hand) | **finalize: cleanup hooks + archive + teardown**, no re-merge |
+| clean + identical to base | nothing was produced | **needs-review** (held, never harvested as an empty run) |
 
 ## The loop lives in the daemon
 
@@ -107,19 +108,26 @@ Per claimed task, each cycle:
 
 1. **Interrupted** with work (`dirty` or `diff`) → `needs-review` (`interrupted`), held for
    the human; an interrupted task with no produced work (`dirty` and `diff` both false)
-   falls through to the empty-branch hold below, so it is held too.
+   falls through to the landed finalize or the empty-branch hold below.
 2. **Blocked** on a live permission/question → alert (deduped by request id, in-memory).
 3. **Busy** session, running background shell/PTY, or an orchestrated run process alive → running; nothing. (A run
    client stuck alive past `MAX_ORCHESTRATED_S` is escaped, so it can never stall a
    task forever.)
 4. **Settled** (session idle or gone) past a settle budget (~30s):
    - worktree missing → `needs-review`
+   - clean + no diff **and the branch is already contained in base** → finalize: the
+     branch produced work after its claim and that work is on base (a human merged it,
+     or a conflict resolution finished outside the loop). There is nothing to merge;
+     run the cleanup hooks, remove the worktree and branch, archive the spec.
    - clean + no diff (the branch tip is still base's tip: nothing was committed since
      the claim) → `needs-review` (`held: branch committed nothing since its claim`),
      honouring `REVIEW_BACKOFF_S`. The commit is the only done signal, so "not busy"
      is never read as "done": the worktree, branch and spec are kept. This covers a
      turn-1 crash, a quota stop, a provider error and an interrupted turn with no work,
-     which are indistinguishable at the git level.
+     which are indistinguishable at the git level. A containment check alone cannot
+     separate it from the landed case above, so the claim's starting commit is recorded
+     (`refs/orch/claims/<branch>`, with the branch reflog as the fallback for older
+     claims).
    - otherwise: the committed verification hook decides, or its absence is the
      implicit unverified state:
      - **hook present, pass** → the hook committed → diff → `merge`; no diff → `remove`
@@ -248,7 +256,7 @@ string cannot do this job.
 | `orch task answer <name> allow|deny` | reply to a blocked permission (or a question's text). An answer is one-time — nothing is persisted |
 | `orch task reset <name>` | delete branch + worktree → back to `todo` (a deliberate human act) |
 | `orch task archive <name>` | close a reviewed `needs-review` task (delete + archive the spec) |
-| `orch task merge <name>` | re-run a merge after a conflict (omit `<name>` from the task's own worktree to merge that task) |
+| `orch task merge <name>` | re-run a merge after a conflict, or finalize a branch whose commits are already contained in base (omit `<name>` from the task's own worktree to merge that task) |
 | `orch cron list` | list the project's scheduled jobs from the base worktree's `.orchestration/config.json` (`--json` for scripts) |
 | `orch cron add [name]` | add a job; on a terminal it prompts for name, schedule, prompt, agent and model. Required: name, schedule, prompt/promptFile; agent and model are optional. Writes the base worktree config and commits it by default (`--no-commit` leaves it for review) |
 | `orch cron update <name>` | amend a job partially; `--schedule`, `--prompt`, `--prompt-file`, `--agent`, `--model`, `--overlap`, `--enabled/--disabled` |
